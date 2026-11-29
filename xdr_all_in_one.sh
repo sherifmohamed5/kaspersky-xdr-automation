@@ -2,7 +2,7 @@
 # ==============================================================
 #  Kaspersky Next XDR & KUMA All-in-One Automated Installer
 # Release: XDR 2.3 Automated Installer
-#  Status:  VERIFIED & WORKING (EDR - Ubuntu 22.04 / 24.04 LTS)
+#  Status:  VERIFIED & WORKING (EDR / XDR - Ubuntu 22.04 / 24.04 LTS)
 # Updated: 2026-11-29
 #  Location: /root/XDR/xdr_all_in_one.sh
 #  Created by: Sherif Saleh
@@ -11,7 +11,7 @@
 #  THIS SCRIPT IS DESIGNED AND INTENDED STRICTLY FOR
 #  PROOF OF CONCEPT (PoC) AND LAB VALIDATION PURPOSES ONLY.
 # ==============================================================
-set -e
+set -eo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -26,8 +26,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="/root/XDR"
 LOGFILE="/var/log/setup_script.log"
 ENV_CACHE="/tmp/.xdr_vars.env"
-KASPERSKY_BOX_TOKEN="4c9c629f3f36444ba0b1"
-KASPERSKY_BOX_URL="https://box.kaspersky.com"
+KASPERSKY_BOX_TOKEN="${KASPERSKY_BOX_TOKEN:-4c9c629f3f36444ba0b1}"
+KASPERSKY_BOX_URL="${KASPERSKY_BOX_URL:-https://box.kaspersky.com}"
 
 # ==============================================================
 # 0. CONFIGURATION & ENVIRONMENT LOADING
@@ -92,6 +92,13 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
+KASPERSKY_BOX_TOKEN="${KASPERSKY_BOX_TOKEN:-4c9c629f3f36444ba0b1}"
+KASPERSKY_BOX_URL="${KASPERSKY_BOX_URL:-https://box.kaspersky.com}"
+
+# Mirror all script output to $LOGFILE for troubleshooting
+mkdir -p "$(dirname "$LOGFILE")"
+exec > >(tee -a "$LOGFILE") 2>&1
+
 # ==============================================================
 # Helper Functions
 # ==============================================================
@@ -104,9 +111,14 @@ clear_all_caches() {
         k0s reset --force >/dev/null 2>&1 || true
     fi
     systemctl stop k0scontroller >/dev/null 2>&1 || true
+    systemctl stop k0sworker >/dev/null 2>&1 || true
 
     # 2. Lazy unmount all active k0s and containerd filesystem mounts
     grep -E '/(run|var/lib)/k0s' /proc/mounts 2>/dev/null | awk '{print $2}' | sort -r | xargs -r umount -f -l 2>/dev/null || true
+
+    # 2b. Purge legacy k0s systemd unit files
+    rm -f /etc/systemd/system/k0scontroller.service /etc/systemd/system/k0sworker.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
 
     # 3. Clean cache files and state directories
     rm -f /tmp/.xdr_vars.env
@@ -134,20 +146,39 @@ validate_ip() {
 download_if_missing() {
     local file_name="$1"
     local url="$2"
+    local optional="${3:-false}"
+
+    if [ -z "$file_name" ] || [ -z "$url" ]; then
+        if [ "$optional" = "true" ]; then
+            echo -e "  ${YELLOW}⚠ [SKIPPED] Optional download not configured in config.env.${NC}"
+            return 0
+        fi
+        echo -e "  ${RED}✖ Missing required package URL or filename in config.env.${NC}"
+        exit 1
+    fi
+
     local file_path="$TARGET_DIR/$file_name"
 
-    if [ -s "$file_path" ]; then
+    if [ -f "$file_path" ] && [ -s "$file_path" ]; then
         echo -e "  ${YELLOW}✔ [SKIPPED]${NC} $file_name already exists ($(du -h "$file_path" | cut -f1))"
-    else
-        echo -e "  ${CYAN}==> Downloading $file_name...${NC}"
-        curl -C - -L -o "$file_path" "$url"
-        if [ -s "$file_path" ]; then
-            echo -e "  ${GREEN}✔ Downloaded $file_name successfully.${NC}"
-        else
-            echo -e "  ${RED}✖ Failed to download $file_name.${NC}"
-            exit 1
+        return 0
+    fi
+
+    echo -e "  ${CYAN}==> Downloading $file_name...${NC}"
+    if curl -fSL -C - -o "$file_path" "$url" || curl -fSL -o "$file_path" "$url"; then
+        if [ -f "$file_path" ] && [ -s "$file_path" ]; then
+            echo -e "  ${GREEN}✔ Downloaded $file_name successfully ($(du -h "$file_path" | cut -f1)).${NC}"
+            return 0
         fi
     fi
+
+    rm -f "$file_path"
+    if [ "$optional" = "true" ]; then
+        echo -e "  ${YELLOW}⚠ Warning: Failed to download optional file $file_name (continuing).${NC}"
+        return 0
+    fi
+    echo -e "  ${RED}✖ Failed to download $file_name from $url.${NC}"
+    exit 1
 }
 
 collect_and_upload_logs() {
@@ -177,16 +208,23 @@ collect_and_upload_logs() {
             
             echo -e "  ${CYAN}==> Packaging logs and YAML files into $LOG_BUNDLE...${NC}"
             
-            YAML_FILES=$(ls "$TARGET_DIR"/*.yaml "$TARGET_DIR"/*.yml 2>/dev/null | xargs -n 1 basename 2>/dev/null || true)
-            
-            if [ -n "$YAML_FILES" ]; then
+            STAGE_DIR=$(mktemp -d /tmp/xdr_diag_XXXXXX)
+            for yf in "$TARGET_DIR"/*.yaml "$TARGET_DIR"/*.yml; do
+                if [ -f "$yf" ]; then
+                    # Redact passwords and PostgreSQL DSN credentials before bundling
+                    sed -E                         -e 's#(postgres://[^:]+:)[^@]+@#\1***REDACTED***@#g'                         -e '/name: (admin_password|grafana_admin_password)/{N;N;s/(value:[[:space:]]*).*/\1"***REDACTED***"/;}'                         "$yf" > "$STAGE_DIR/$(basename "$yf")"
+                fi
+            done
+
+            if [ -n "$(ls -A "$STAGE_DIR" 2>/dev/null)" ]; then
                 tar -czf "$LOG_BUNDLE" \
                     -C / root/.kdt \
-                    -C "$TARGET_DIR" $YAML_FILES \
+                    -C "$STAGE_DIR" . \
                     -C /var/log setup_script.log 2>/dev/null || tar -czf "$LOG_BUNDLE" -C / root/.kdt 2>/dev/null || true
             else
                 tar -czf "$LOG_BUNDLE" -C / root/.kdt -C /var/log setup_script.log 2>/dev/null || tar -czf "$LOG_BUNDLE" -C / root/.kdt 2>/dev/null || true
             fi
+            rm -rf "$STAGE_DIR"
 
             echo -e "  ${GREEN}✔ Diagnostic archive created: ${BOLD}$LOG_BUNDLE${NC} ($(du -h "$LOG_BUNDLE" 2>/dev/null | cut -f1))"
             echo -e "  ${CYAN}==> Uploading bundle to Kaspersky Box...${NC}"
@@ -291,23 +329,18 @@ PYUPLOAD
 echo -e "${CYAN}${BOLD}"
 echo "╔════════════════════════════════════════════════════════════╗"
 echo "║   Kaspersky Next XDR Expert 2.3 & KUMA Installer           ║"
-echo "║    Status: VERIFIED & WORKING (EDR - Ubuntu 22.04/24.04)   ║"
+echo "║  Status: VERIFIED & WORKING (EDR/XDR - Ubuntu 22.04/24.04) ║"
 echo "║                                                            ║"
 echo "║    [!] NOTICE: THIS SCRIPT IS STRICTLY DESIGNED FOR        ║"
 echo "║        PROOF OF CONCEPT (PoC) & LAB PURPOSES ONLY.         ║"
 echo "╚════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
-# ==============================================================
-# AUTOMATIC PRE-DEPLOYMENT CACHE CLEARING
-# ==============================================================
-echo -e "${YELLOW}${BOLD}==> Initializing clean deployment environment...${NC}"
-clear_all_caches
+
 
 
 configure_and_verify_kubectl() {
-    echo -e "
-${CYAN}${BOLD}=============================================================="
+    echo -e "\n${CYAN}${BOLD}=============================================================="
     echo " Configuring kubectl & Verifying Cluster Connectivity"
     echo -e "==============================================================${NC}"
 
@@ -340,8 +373,7 @@ ${CYAN}${BOLD}=============================================================="
         return 1
     fi
 
-    echo -e "
-  ${CYAN}--> Testing Kubernetes API server connectivity (kubectl cluster-info)...${NC}"
+    echo -e "\n  ${CYAN}--> Testing Kubernetes API server connectivity (kubectl cluster-info)...${NC}"
     if kubectl cluster-info; then
         echo -e "  ${GREEN}✔ Kubernetes API server is reachable.${NC}"
     else
@@ -349,26 +381,21 @@ ${CYAN}${BOLD}=============================================================="
         return 1
     fi
 
-    echo -e "
-  ${CYAN}--> Checking Cluster Nodes (kubectl get nodes -o wide)...${NC}"
+    echo -e "\n  ${CYAN}--> Checking Cluster Nodes (kubectl get nodes -o wide)...${NC}"
     kubectl get nodes -o wide || true
 
-    echo -e "
-  ${CYAN}--> Checking Cluster Pods Summary (kubectl get pods -A)...${NC}"
+    echo -e "\n  ${CYAN}--> Checking Cluster Pods Summary (kubectl get pods -A)...${NC}"
     kubectl get pods -A || true
 
-    echo -e "
-  ${CYAN}--> Checking OSMP Gateway HTTPS Endpoints...${NC}"
+    echo -e "\n  ${CYAN}--> Checking OSMP Gateway HTTPS Endpoints...${NC}"
     for svc in console api kuma monitoring; do
         local url="https://${svc}.${DOMAIN_NAME}"
         local code
         code=$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 "$url" || echo "000")
         if [ "$code" != "000" ]; then
-            printf "  %-38s ${GREEN}✔ Reachable (HTTP %s)${NC}
-" "$url" "$code"
+            printf "  %-38s ${GREEN}✔ Reachable (HTTP %s)${NC}\n" "$url" "$code"
         else
-            printf "  %-38s ${YELLOW}⚠ No response yet (HTTP %s)${NC}
-" "$url" "$code"
+            printf "  %-38s ${YELLOW}⚠ No response yet (HTTP %s)${NC}\n" "$url" "$code"
         fi
     done
     echo ""
@@ -404,10 +431,12 @@ SUGG_INGRESS="${DEFAULT_INGRESS_IP:-10.0.0.182}"
 while true; do
     read -rp "$(echo -e "${BOLD}2. Kubernetes Gateway / Ingress IP (Format: X.X.X.X)${NC} [${YELLOW}$SUGG_INGRESS${NC}]: ")" input_ingress
     INGRESS_IP="${input_ingress:-$SUGG_INGRESS}"
-    if validate_ip "$INGRESS_IP"; then
-        break
-    else
+    if ! validate_ip "$INGRESS_IP"; then
         echo -e "${RED}✖ Invalid IPv4 format. Try again.${NC}"
+    elif [ "$INGRESS_IP" = "$HOST_IP" ]; then
+        echo -e "${RED}✖ Ingress IP ($INGRESS_IP) cannot be the same as Target Node Host IP ($HOST_IP). Choose a dedicated static IP in the same subnet.${NC}"
+    else
+        break
     fi
 done
 
@@ -432,8 +461,7 @@ if [ -n "${DEPLOYMENT_MODE:-}" ] && [ -z "${ALL_SERVICES_IN_CLUSTER:-}" ]; then
 fi
 
 if [ -z "${ALL_SERVICES_IN_CLUSTER:-}" ]; then
-    echo -e "
-${BOLD}5. Select Deployment Architecture (Inside vs. Outside Kubernetes):${NC}"
+    echo -e "\n${BOLD}5. Select Deployment Architecture (Inside vs. Outside Kubernetes):${NC}"
     echo -e "  ${CYAN}[1] EDR Only (Inside Kubernetes)${NC}  — Deploy all KUMA services inside the Kubernetes cluster (inventory=/dev/null, license=/dev/null)"
     echo -e "  ${CYAN}[2] Full XDR (Outside Kubernetes)${NC} — Deploy KUMA services outside the Kubernetes cluster (uses KUMA inventory YAML + license file)"
     while true; do
@@ -574,14 +602,24 @@ else
 fi
 
 # ==============================================================
+# PRE-DEPLOYMENT CACHE CLEARING (After Parameters & DNS Confirmed)
+# ==============================================================
+echo -e "\n${YELLOW}${BOLD}==> Initializing clean deployment environment...${NC}"
+clear_all_caches
+
+# ==============================================================
 # STEP 3: Smart Downloader
 # ==============================================================
 echo -e "\n${GREEN}${BOLD}[3/5] Checking Distribution Packages in $TARGET_DIR...${NC}"
 
 download_if_missing "$BIN_FILE" "$BIN_URL"
 download_if_missing "$XDR_TAR_FILE" "$XDR_TAR_URL"
-download_if_missing "$PLUGIN_TAR_FILE" "$PLUGIN_TAR_URL"
-download_if_missing "$LICENSE_FILE" "$LICENSE_URL"
+download_if_missing "$PLUGIN_TAR_FILE" "$PLUGIN_TAR_URL" "true"
+if [ "$ALL_SERVICES_IN_CLUSTER" = "true" ]; then
+    download_if_missing "$LICENSE_FILE" "$LICENSE_URL" "true"
+else
+    download_if_missing "$LICENSE_FILE" "$LICENSE_URL"
+fi
 
 # ==============================================================
 # STEP 4: OS Preparation, Updates & PostgreSQL 16 Setup
@@ -658,9 +696,13 @@ if [ "$AVAILABLE_SPACE_ROOT" -lt "$REQUIRED_SPACE_ROOT" ]; then
 fi
 echo -e "  ${GREEN}✔ Disk space: ${AVAILABLE_SPACE_ROOT}GB available.${NC}"
 
-# 6. IPv6 & Firewall
-sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
-sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+# 6. IPv6, IP Forwarding & Firewall (Persistent)
+cat << 'SYSCTLEOF' > /etc/sysctl.d/99-xdr.conf
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv4.ip_forward = 1
+SYSCTLEOF
+sysctl --system >/dev/null 2>&1 || true
 sed -i '/:[0-9a-fA-F]\{1,4\}/d' /etc/hosts >/dev/null 2>&1 || true
 systemctl stop ufw >/dev/null 2>&1 || true
 systemctl disable ufw >/dev/null 2>&1 || true
@@ -713,7 +755,7 @@ else
 fi
 
 # 10. Required Packages & Chrony
-apt-get install -y -qq curl docker.io python3 chrony sshpass >/dev/null 2>&1
+apt-get install -y -qq curl docker.io python3 chrony sshpass nfs-common open-iscsi wireguard wireguard-tools >/dev/null 2>&1
 systemctl enable --now chrony >/dev/null 2>&1 || true
 
 # 10b. Install kubectl CLI
@@ -779,7 +821,8 @@ host    all     all     ::/0          scram-sha-256
 EOF
 systemctl reload postgresql
 
-sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '$UNIFIED_PASSWORD';" >/dev/null 2>&1
+PG_ESCAPED_PWD="${UNIFIED_PASSWORD//\'/\'\'}"
+sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '${PG_ESCAPED_PWD}';" >/dev/null 2>&1
 sudo -u postgres psql -d postgres -c "CREATE EXTENSION IF NOT EXISTS btree_gin;" >/dev/null 2>&1
 echo -e "  ${GREEN}✔ PostgreSQL 16 ready with unified password.${NC}"
 
@@ -788,25 +831,35 @@ echo -e "  ${GREEN}✔ PostgreSQL 16 ready with unified password.${NC}"
 # ==============================================================
 echo -e "\n${GREEN}${BOLD}[5/5] Generating YAML Files & Launching KDT Deployment...${NC}"
 
-python3 - <<PYEOF
+HOST_IP="$HOST_IP" \
+INGRESS_IP="$INGRESS_IP" \
+DOMAIN_NAME="$DOMAIN_NAME" \
+HOST_DOMAIN="$HOST_DOMAIN" \
+UNIFIED_PASSWORD="$UNIFIED_PASSWORD" \
+RAND_ID="$RAND_ID" \
+TARGET_DIR="$TARGET_DIR" \
+ALL_SERVICES_IN_CLUSTER="$ALL_SERVICES_IN_CLUSTER" \
+LICENSE_FILE="$LICENSE_FILE" \
+python3 - <<'PYEOF'
 import os
 from urllib.parse import quote_plus
 
-host_ip = "$HOST_IP"
-ingress_ip = "$INGRESS_IP"
-domain = "$DOMAIN_NAME"
-host_domain = "$HOST_DOMAIN"
-master_pwd = """$UNIFIED_PASSWORD"""
-rand_id = "$RAND_ID"
-target_dir = "$TARGET_DIR"
-all_in_cluster = "$ALL_SERVICES_IN_CLUSTER" == "true"
+host_ip = os.environ["HOST_IP"]
+ingress_ip = os.environ["INGRESS_IP"]
+domain = os.environ["DOMAIN_NAME"]
+host_domain = os.environ["HOST_DOMAIN"]
+master_pwd = os.environ["UNIFIED_PASSWORD"]
+yaml_pwd = master_pwd.replace("'", "''")
+rand_id = os.environ["RAND_ID"]
+target_dir = os.environ["TARGET_DIR"]
+all_in_cluster = os.environ["ALL_SERVICES_IN_CLUSTER"] == "true"
 
 encoded_pwd = quote_plus(master_pwd)
 psql_dsn = f"postgres://postgres:{encoded_pwd}@{host_ip}:5432"
 
 inventory_file = os.path.join(target_dir, f"single.inventory_{rand_id}.yml")
 smp_param_file = os.path.join(target_dir, f"singlenode.smp_param_{rand_id}.yaml")
-license_file = os.path.join(target_dir, "$LICENSE_FILE")
+license_file = os.path.join(target_dir, os.environ["LICENSE_FILE"])
 
 if all_in_cluster:
     inventory_val = "/dev/null"
@@ -842,7 +895,7 @@ parameters:
       path: /root/.ssh/id_rsa
   - name: admin_password
     source:
-      value: '{master_pwd}'
+      value: '{yaml_pwd}'
   - name: low_resources
     source:
       value: "true"
@@ -875,7 +928,7 @@ parameters:
       value: "admin"
   - name: grafana_admin_password
     source:
-      value: '{master_pwd}'
+      value: '{yaml_pwd}'
 
 """
 
@@ -925,9 +978,14 @@ print(f"  ✔ Created Parameter YAML: {smp_param_file}")
 PYEOF
 
 SMP_PARAM_FILE="$TARGET_DIR/singlenode.smp_param_${RAND_ID}.yaml"
-XDR_TAR=$(ls -t "$TARGET_DIR"/xdr-*.tar 2>/dev/null | head -n 1)
-if [ -z "$XDR_TAR" ]; then
+if [ -n "${XDR_TAR_FILE:-}" ] && [ -f "$TARGET_DIR/$XDR_TAR_FILE" ]; then
     XDR_TAR="$TARGET_DIR/$XDR_TAR_FILE"
+else
+    XDR_TAR=$(ls -t "$TARGET_DIR"/xdr-*.tar 2>/dev/null | head -n 1 || true)
+fi
+if [ -z "$XDR_TAR" ] || [ ! -f "$XDR_TAR" ]; then
+    echo -e "${RED}✖ XDR archive not found in $TARGET_DIR (expected: ${XDR_TAR_FILE:-xdr-*.tar}).${NC}"
+    exit 1
 fi
 
 cd "$TARGET_DIR"
