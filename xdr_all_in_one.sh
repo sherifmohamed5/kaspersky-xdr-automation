@@ -95,9 +95,7 @@ fi
 KASPERSKY_BOX_TOKEN="${KASPERSKY_BOX_TOKEN:-4c9c629f3f36444ba0b1}"
 KASPERSKY_BOX_URL="${KASPERSKY_BOX_URL:-https://box.kaspersky.com}"
 
-# Mirror all script output to $LOGFILE for troubleshooting
-mkdir -p "$(dirname "$LOGFILE")"
-exec > >(tee -a "$LOGFILE") 2>&1
+# Keep stdout/stderr attached to the live TTY so KDT and curl display progress bars
 
 # ==============================================================
 # Helper Functions
@@ -165,7 +163,7 @@ download_if_missing() {
     fi
 
     echo -e "  ${CYAN}==> Downloading $file_name...${NC}"
-    if curl -fSL -C - -o "$file_path" "$url" || curl -fSL -o "$file_path" "$url"; then
+    if curl -fL --progress-bar -C - -o "$file_path" "$url" || curl -fL --progress-bar -o "$file_path" "$url"; then
         if [ -f "$file_path" ] && [ -s "$file_path" ]; then
             echo -e "  ${GREEN}✔ Downloaded $file_name successfully ($(du -h "$file_path" | cut -f1)).${NC}"
             return 0
