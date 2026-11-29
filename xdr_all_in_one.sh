@@ -1,9 +1,9 @@
 #!/bin/bash
 # ==============================================================
-#  Kaspersky Next XDR 2.3 & KUMA All-in-One Automated Installer
-#  Release: Final Delivery (PoC Edition - v2.3)
+#  Kaspersky Next XDR & KUMA All-in-One Automated Installer
+# Release: XDR 2.3 Automated Installer
 #  Status:  VERIFIED & WORKING (EDR - Ubuntu 22.04 / 24.04 LTS)
-#  Updated: 2026-10-14
+# Updated: 2026-11-29
 #  Location: /root/XDR/xdr_all_in_one.sh
 #  Created by: Sherif Saleh
 # 
@@ -49,16 +49,22 @@ if [ -n "$CONFIG_FILE" ]; then
 else
     mkdir -p "$TARGET_DIR"
     cat << 'CONFEOF' > "$TARGET_DIR/config.env"
+XDR_VERSION="2.3"
 TARGET_DIR="/root/XDR"
 BIN_URL=""
 XDR_TAR_URL=""
 PLUGIN_TAR_URL=""
 LICENSE_URL=""
+BIN_FILE=""
+XDR_TAR_FILE=""
+PLUGIN_TAR_FILE=""
+LICENSE_FILE=""
+DEPLOYMENT_MODE=""
+ALL_SERVICES_IN_CLUSTER=""
 DEFAULT_HOST_IP=""
 DEFAULT_INGRESS_IP=""
 DEFAULT_DOMAIN_NAME="smp.local"
-DEFAULT_HOST_DOMAIN="xdr.local"
-ALL_SERVICES_IN_CLUSTER=""
+DEFAULT_HOST_DOMAIN="XDR.local"
 UNIFIED_PASSWORD=""
 CONFEOF
     source "$TARGET_DIR/config.env"
@@ -67,15 +73,19 @@ fi
 TARGET_DIR="${TARGET_DIR:-/root/XDR}"
 mkdir -p "$TARGET_DIR"
 
-# Dynamically resolve archive filenames from URLs (defaulting to 2.3 filenames)
-BIN_FILE_NAME=$(basename "${BIN_URL%%\?*}" 2>/dev/null)
-BIN_FILE_NAME="${BIN_FILE_NAME:-bin.tar.gz}"
+# Dynamically resolve filenames from URLs in config.env if not explicitly set
+BIN_FILE="${BIN_FILE:-$(basename "${BIN_URL%%\?*}")}"
+XDR_TAR_FILE="${XDR_TAR_FILE:-$(basename "${XDR_TAR_URL%%\?*}")}"
+PLUGIN_TAR_FILE="${PLUGIN_TAR_FILE:-$(basename "${PLUGIN_TAR_URL%%\?*}")}"
 
-XDR_TAR_NAME=$(basename "${XDR_TAR_URL%%\?*}" 2>/dev/null)
-XDR_TAR_NAME="${XDR_TAR_NAME:-xdr-2.3.281-en.tar}"
-
-PLUGIN_TAR_NAME=$(basename "${PLUGIN_TAR_URL%%\?*}" 2>/dev/null)
-PLUGIN_TAR_NAME="${PLUGIN_TAR_NAME:-plugin-kesw_14.1.0.7445.tar}"
+if [ -z "${LICENSE_FILE:-}" ]; then
+    LICENSE_BASENAME=$(basename "${LICENSE_URL%%\?*}")
+    if [[ "$LICENSE_BASENAME" =~ \.(key|lic)$ ]]; then
+        LICENSE_FILE="$LICENSE_BASENAME"
+    else
+        LICENSE_FILE="license.key"
+    fi
+fi
 
 if [ "$(id -u)" != "0" ]; then
     echo -e "${RED}Error: This script must be run as root (or with sudo).${NC}" 1>&2
@@ -129,21 +139,12 @@ download_if_missing() {
     if [ -s "$file_path" ]; then
         echo -e "  ${YELLOW}✔ [SKIPPED]${NC} $file_name already exists ($(du -h "$file_path" | cut -f1))"
     else
-        if [ -z "$url" ]; then
-            echo -e "  ${RED}✖ URL for $file_name is empty in config.env.${NC}"
-            exit 1
-        fi
         echo -e "  ${CYAN}==> Downloading $file_name...${NC}"
-        if ! curl -f -C - -L -o "$file_path" "$url"; then
-            echo -e "  ${YELLOW}⚠ Resume failed or unsupported, retrying fresh download for $file_name...${NC}"
-            rm -f "$file_path"
-            curl -f -L -o "$file_path" "$url"
-        fi
+        curl -C - -L -o "$file_path" "$url"
         if [ -s "$file_path" ]; then
-            echo -e "  ${GREEN}✔ Downloaded $file_name successfully ($(du -h "$file_path" | cut -f1)).${NC}"
+            echo -e "  ${GREEN}✔ Downloaded $file_name successfully.${NC}"
         else
             echo -e "  ${RED}✖ Failed to download $file_name.${NC}"
-            rm -f "$file_path"
             exit 1
         fi
     fi
@@ -289,7 +290,7 @@ PYUPLOAD
 # ==============================================================
 echo -e "${CYAN}${BOLD}"
 echo "╔════════════════════════════════════════════════════════════╗"
-echo "║    Kaspersky Next XDR 2.3 & KUMA All-in-One Installer      ║"
+echo "║   Kaspersky Next XDR Expert 2.3 & KUMA Installer           ║"
 echo "║    Status: VERIFIED & WORKING (EDR - Ubuntu 22.04/24.04)   ║"
 echo "║                                                            ║"
 echo "║    [!] NOTICE: THIS SCRIPT IS STRICTLY DESIGNED FOR        ║"
@@ -302,6 +303,76 @@ echo -e "${NC}"
 # ==============================================================
 echo -e "${YELLOW}${BOLD}==> Initializing clean deployment environment...${NC}"
 clear_all_caches
+
+
+configure_and_verify_kubectl() {
+    echo -e "
+${CYAN}${BOLD}=============================================================="
+    echo " Configuring kubectl & Verifying Cluster Connectivity"
+    echo -e "==============================================================${NC}"
+
+    if ! command -v kubectl >/dev/null 2>&1; then
+        echo -e "  ${YELLOW}⚠ kubectl is not installed; skipping kubeconfig verification.${NC}"
+        return 0
+    fi
+
+    local kdt_cfg="/root/.kdt/cluster.config"
+    if [ ! -s "$kdt_cfg" ]; then
+        echo -e "  ${YELLOW}⚠ $kdt_cfg not found yet. Waiting 10s for KDT to finalize kubeconfig...${NC}"
+        sleep 10
+    fi
+
+    if [ -s "$kdt_cfg" ]; then
+        mkdir -p /root/.kube
+        chmod 700 /root/.kube
+        cp -f "$kdt_cfg" /root/.kube/config
+        chmod 600 /root/.kube/config
+        export KUBECONFIG=/root/.kube/config
+
+        if ! grep -q "KUBECONFIG=" /root/.bashrc 2>/dev/null; then
+            echo 'export KUBECONFIG=/root/.kube/config' >> /root/.bashrc
+        fi
+        echo -e "  ${GREEN}✔ Kubeconfig synced to /root/.kube/config and exported in /root/.bashrc.${NC}"
+    elif [ -s "/root/.kube/config" ]; then
+        export KUBECONFIG=/root/.kube/config
+    else
+        echo -e "  ${RED}✖ No kubeconfig found at $kdt_cfg or /root/.kube/config.${NC}"
+        return 1
+    fi
+
+    echo -e "
+  ${CYAN}--> Testing Kubernetes API server connectivity (kubectl cluster-info)...${NC}"
+    if kubectl cluster-info; then
+        echo -e "  ${GREEN}✔ Kubernetes API server is reachable.${NC}"
+    else
+        echo -e "  ${RED}✖ Unable to reach Kubernetes API server via kubectl.${NC}"
+        return 1
+    fi
+
+    echo -e "
+  ${CYAN}--> Checking Cluster Nodes (kubectl get nodes -o wide)...${NC}"
+    kubectl get nodes -o wide || true
+
+    echo -e "
+  ${CYAN}--> Checking Cluster Pods Summary (kubectl get pods -A)...${NC}"
+    kubectl get pods -A || true
+
+    echo -e "
+  ${CYAN}--> Checking OSMP Gateway HTTPS Endpoints...${NC}"
+    for svc in console api kuma monitoring; do
+        local url="https://${svc}.${DOMAIN_NAME}"
+        local code
+        code=$(curl -k -s -o /dev/null -w "%{http_code}" --max-time 5 "$url" || echo "000")
+        if [ "$code" != "000" ]; then
+            printf "  %-38s ${GREEN}✔ Reachable (HTTP %s)${NC}
+" "$url" "$code"
+        else
+            printf "  %-38s ${YELLOW}⚠ No response yet (HTTP %s)${NC}
+" "$url" "$code"
+        fi
+    done
+    echo ""
+}
 
 # ==============================================================
 # STEP 1: Parameter Collection & Unified Password
@@ -340,27 +411,58 @@ while true; do
     fi
 done
 
-SUGG_DOMAIN=$(echo "${DEFAULT_DOMAIN_NAME:-smp.local}" | tr '[:upper:]' '[:lower:]')
+SUGG_DOMAIN="${DEFAULT_DOMAIN_NAME:-smp.local}"
 read -rp "$(echo -e "${BOLD}3. SMP Service Domain Name${NC} [${YELLOW}$SUGG_DOMAIN${NC}]: ")" input_domain
-DOMAIN_NAME=$(echo "${input_domain:-$SUGG_DOMAIN}" | tr '[:upper:]' '[:lower:]')
+DOMAIN_NAME="${input_domain:-$SUGG_DOMAIN}"
 
-SUGG_HOST_DOM=$(echo "${DEFAULT_HOST_DOMAIN:-$DOMAIN_NAME}" | tr '[:upper:]' '[:lower:]')
+SUGG_HOST_DOM="${DEFAULT_HOST_DOMAIN:-$DOMAIN_NAME}"
 read -rp "$(echo -e "${BOLD}4. Host Domain Name (Machine FQDN & Inventory)${NC} [${YELLOW}$SUGG_HOST_DOM${NC}]: ")" input_host_domain
-HOST_DOMAIN=$(echo "${input_host_domain:-$SUGG_HOST_DOM}" | tr '[:upper:]' '[:lower:]')
+HOST_DOMAIN="${input_host_domain:-$SUGG_HOST_DOM}"
 
-if [ -z "$ALL_SERVICES_IN_CLUSTER" ]; then
-    read -rp "$(echo -e "${BOLD}5. Are all KUMA services installed inside the Kubernetes cluster? [Y/n]: ${NC}")" input_cluster_services
-    input_cluster_services="${input_cluster_services:-Y}"
-    case "$input_cluster_services" in
-        [Yy]*) ALL_SERVICES_IN_CLUSTER="true" ;;
-        *) ALL_SERVICES_IN_CLUSTER="false" ;;
+# Resolve EDR (Inside Kubernetes) vs XDR (Outside Kubernetes)
+if [ -n "${DEPLOYMENT_MODE:-}" ] && [ -z "${ALL_SERVICES_IN_CLUSTER:-}" ]; then
+    case "${DEPLOYMENT_MODE,,}" in
+        edr|in-cluster|inside)
+            ALL_SERVICES_IN_CLUSTER="true"
+            ;;
+        xdr|external|outside)
+            ALL_SERVICES_IN_CLUSTER="false"
+            ;;
     esac
 fi
 
+if [ -z "${ALL_SERVICES_IN_CLUSTER:-}" ]; then
+    echo -e "
+${BOLD}5. Select Deployment Architecture (Inside vs. Outside Kubernetes):${NC}"
+    echo -e "  ${CYAN}[1] EDR Only (Inside Kubernetes)${NC}  — Deploy all KUMA services inside the Kubernetes cluster (inventory=/dev/null, license=/dev/null)"
+    echo -e "  ${CYAN}[2] Full XDR (Outside Kubernetes)${NC} — Deploy KUMA services outside the Kubernetes cluster (uses KUMA inventory YAML + license file)"
+    while true; do
+        read -rp "$(echo -e "${BOLD}Choose deployment mode [1 = EDR Inside K8s / 2 = XDR Outside K8s] (default 1): ${NC}")" mode_choice
+        mode_choice="${mode_choice:-1}"
+        case "$mode_choice" in
+            1|[Ee][Dd][Rr]|[Yy]*)
+                DEPLOYMENT_MODE="edr"
+                ALL_SERVICES_IN_CLUSTER="true"
+                break
+                ;;
+            2|[Xx][Dd][Rr]|[Nn]*)
+                DEPLOYMENT_MODE="xdr"
+                ALL_SERVICES_IN_CLUSTER="false"
+                break
+                ;;
+            *)
+                echo -e "${RED}✖ Invalid choice. Please enter 1 (EDR Inside Kubernetes) or 2 (XDR Outside Kubernetes).${NC}"
+                ;;
+        esac
+    done
+fi
+
 if [ "$ALL_SERVICES_IN_CLUSTER" = "true" ]; then
-    echo -e "  ${GREEN}✔ In-Cluster Mode: 'inventory' and 'license' will be set to /dev/null.${NC}"
+    DEPLOYMENT_MODE="edr"
+    echo -e "  ${GREEN}✔ EDR Only (Inside Kubernetes): All KUMA services will run inside k0s ('inventory' and 'license' set to /dev/null).${NC}"
 else
-    echo -e "  ${GREEN}✔ Standard Deployment: 'inventory' and 'license' will link to local files.${NC}"
+    DEPLOYMENT_MODE="xdr"
+    echo -e "  ${GREEN}✔ Full XDR (Outside Kubernetes): KUMA services will be deployed outside Kubernetes ('inventory' and 'license' linked to local files).${NC}"
 fi
 
 if [ -z "$UNIFIED_PASSWORD" ]; then
@@ -447,6 +549,8 @@ test_dns_record "monitoring.${DOMAIN_NAME}"   "$INGRESS_IP"
 test_dns_record "admsrv.${DOMAIN_NAME}"       "$INGRESS_IP"
 test_dns_record "agentserver.${DOMAIN_NAME}"  "$INGRESS_IP"
 test_dns_record "updater.${DOMAIN_NAME}"      "$INGRESS_IP"
+KUMA_WILDCARD_RAND=$(shuf -i 10000-99999 -n 1)
+test_dns_record "${KUMA_WILDCARD_RAND}.kuma.${DOMAIN_NAME}" "$INGRESS_IP"
 test_dns_record "${HOST_DOMAIN}"              "$HOST_IP"
 
 echo "----------------------------------------------------------------------"
@@ -454,7 +558,7 @@ echo "----------------------------------------------------------------------"
 if [ "$PASSED_DNS" -ne "$TOTAL_DNS" ]; then
     echo -e "${RED}✖ DNS Check: $PASSED_DNS/$TOTAL_DNS passed.${NC}"
     echo -e "\n${CYAN}${BOLD}Required DNS Records on your DNS Server (or /etc/hosts):${NC}"
-    echo "$INGRESS_IP console.$DOMAIN_NAME api.$DOMAIN_NAME kuma.$DOMAIN_NAME monitoring.$DOMAIN_NAME admsrv.$DOMAIN_NAME agentserver.$DOMAIN_NAME updater.$DOMAIN_NAME"
+    echo "$INGRESS_IP console.$DOMAIN_NAME api.$DOMAIN_NAME kuma.$DOMAIN_NAME *.kuma.$DOMAIN_NAME monitoring.$DOMAIN_NAME admsrv.$DOMAIN_NAME agentserver.$DOMAIN_NAME updater.$DOMAIN_NAME"
     echo "$HOST_IP $HOST_DOMAIN"
     echo ""
     read -rp "$(echo -e "${BOLD}Do you want to continue despite DNS warnings? [y/N]: ${NC}")" dns_continue
@@ -466,18 +570,18 @@ if [ "$PASSED_DNS" -ne "$TOTAL_DNS" ]; then
             ;;
     esac
 else
-    echo -e "${GREEN}✔ All 8 DNS records verified successfully.${NC}"
+    echo -e "${GREEN}✔ All $TOTAL_DNS DNS records (including *.kuma wildcard) verified successfully.${NC}"
 fi
 
 # ==============================================================
-# STEP 3: Smart Downloader (XDR 2.3 Packages)
+# STEP 3: Smart Downloader
 # ==============================================================
 echo -e "\n${GREEN}${BOLD}[3/5] Checking Distribution Packages in $TARGET_DIR...${NC}"
 
-download_if_missing "$BIN_FILE_NAME" "$BIN_URL"
-download_if_missing "$XDR_TAR_NAME" "$XDR_TAR_URL"
-download_if_missing "$PLUGIN_TAR_NAME" "$PLUGIN_TAR_URL"
-download_if_missing "license.key" "$LICENSE_URL"
+download_if_missing "$BIN_FILE" "$BIN_URL"
+download_if_missing "$XDR_TAR_FILE" "$XDR_TAR_URL"
+download_if_missing "$PLUGIN_TAR_FILE" "$PLUGIN_TAR_URL"
+download_if_missing "$LICENSE_FILE" "$LICENSE_URL"
 
 # ==============================================================
 # STEP 4: OS Preparation, Updates & PostgreSQL 16 Setup
@@ -608,9 +712,24 @@ else
     echo -e "  ${YELLOW}⚠ Warning: Local SSH key self-test could not verify immediate login.${NC}"
 fi
 
-# 10. Required OSMP & Cluster Packages & Chrony
-apt-get install -y -qq curl tar docker.io python3 chrony sshpass nfs-common open-iscsi wireguard wireguard-tools >/dev/null 2>&1
+# 10. Required Packages & Chrony
+apt-get install -y -qq curl docker.io python3 chrony sshpass >/dev/null 2>&1
 systemctl enable --now chrony >/dev/null 2>&1 || true
+
+# 10b. Install kubectl CLI
+echo -e "  ${GREEN}Checking & installing kubectl...${NC}"
+if ! command -v kubectl >/dev/null 2>&1; then
+    KUBECTL_VER=$(curl -fsSL https://dl.k8s.io/release/stable.txt 2>/dev/null || echo "v1.31.2")
+    ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
+    if curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl; then
+        chmod +x /usr/local/bin/kubectl
+        echo -e "  ${GREEN}✔ kubectl installed ($(kubectl version --client 2>/dev/null | head -n 1)).${NC}"
+    else
+        echo -e "  ${YELLOW}⚠ Warning: Could not download kubectl from dl.k8s.io.${NC}"
+    fi
+else
+    echo -e "  ${GREEN}✔ kubectl already installed ($(kubectl version --client 2>/dev/null | head -n 1)).${NC}"
+fi
 
 # 11. PostgreSQL 16 Installation & Tuning
 echo -e "  ${GREEN}Installing & tuning PostgreSQL 16...${NC}"
@@ -646,7 +765,6 @@ ALTER SYSTEM SET effective_cache_size = '4GB';
 ALTER SYSTEM SET maintenance_work_mem = '128MB';
 ALTER SYSTEM SET work_mem = '16MB';
 ALTER SYSTEM SET temp_buffers = '24MB';
-ALTER SYSTEM SET max_stack_depth = '7MB';
 ALTER SYSTEM SET max_parallel_workers_per_gather = 0;
 ALTER SYSTEM SET max_connections = '512';
 EOF
@@ -688,7 +806,7 @@ psql_dsn = f"postgres://postgres:{encoded_pwd}@{host_ip}:5432"
 
 inventory_file = os.path.join(target_dir, f"single.inventory_{rand_id}.yml")
 smp_param_file = os.path.join(target_dir, f"singlenode.smp_param_{rand_id}.yaml")
-license_file = os.path.join(target_dir, "license.key")
+license_file = os.path.join(target_dir, "$LICENSE_FILE")
 
 if all_in_cluster:
     inventory_val = "/dev/null"
@@ -697,7 +815,7 @@ else:
     inventory_val = inventory_file
     license_val = license_file
 
-# 1. singlenode.smp_param_<RAND_ID>.yaml (KDT 2.3 schema)
+# 1. singlenode.smp_param_<RAND_ID>.yaml (Clean KDT 2.3 schema)
 smp_param_content = f"""# For more information about the installation parameters listed below, refer to Online Help.
 schemaType: ParameterSet
 schemaVersion: 1.0.1
@@ -734,6 +852,9 @@ parameters:
   - name: openbao_ha_mode
     source:
       value: "false"
+  - name: openbao_standalone
+    source:
+      value: "true"
   - name: inventory
     source:
       value: "{inventory_val}"
@@ -804,13 +925,13 @@ print(f"  ✔ Created Parameter YAML: {smp_param_file}")
 PYEOF
 
 SMP_PARAM_FILE="$TARGET_DIR/singlenode.smp_param_${RAND_ID}.yaml"
-XDR_TAR="$TARGET_DIR/$XDR_TAR_NAME"
-if [ ! -f "$XDR_TAR" ]; then
-    XDR_TAR=$(ls -t "$TARGET_DIR"/xdr-2.3*.tar "$TARGET_DIR"/xdr-*.tar 2>/dev/null | head -n 1)
+XDR_TAR=$(ls -t "$TARGET_DIR"/xdr-*.tar 2>/dev/null | head -n 1)
+if [ -z "$XDR_TAR" ]; then
+    XDR_TAR="$TARGET_DIR/$XDR_TAR_FILE"
 fi
 
 cd "$TARGET_DIR"
-tar -xvf "$TARGET_DIR/$BIN_FILE_NAME" -C "$TARGET_DIR"
+tar -xvf "$TARGET_DIR/$BIN_FILE" -C "$TARGET_DIR" 2>/dev/null || tar -xf "$TARGET_DIR/$BIN_FILE" -C "$TARGET_DIR"
 
 if [ -f "$TARGET_DIR/bin/kdt" ]; then
     mv -f "$TARGET_DIR/bin/kdt" "$TARGET_DIR/kdt"
@@ -829,7 +950,7 @@ else
 fi
 
 echo -e "\n${CYAN}${BOLD}=============================================================="
-echo " Ready to deploy Kaspersky Next XDR 2.3 Single-Node Cluster"
+echo " Ready to deploy Kaspersky Next XDR Single-Node Cluster"
 echo " Location:         $TARGET_DIR"
 echo " Package Archive:  $XDR_TAR"
 echo " Parameter File:   $SMP_PARAM_FILE"
@@ -880,6 +1001,7 @@ case "$confirm" in
             collect_and_upload_logs
         else
             echo -e "\n${GREEN}${BOLD}✔ Deployment process completed successfully!${NC}\n"
+            configure_and_verify_kubectl || true
         fi
         ;;
     *)
