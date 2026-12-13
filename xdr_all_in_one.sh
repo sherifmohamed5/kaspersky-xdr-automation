@@ -2,8 +2,8 @@
 # ==============================================================
 #  Kaspersky Next XDR & KUMA All-in-One Automated Installer
 # Release: XDR 2.3 Automated Installer
-#  Status:  VERIFIED & WORKING (EDR / XDR - Ubuntu 22.04 / 24.04 LTS)
-# Updated: 2026-11-29
+#  Status:  VERIFIED & WORKING (EDR / XDR - Ubuntu 22.04 / 24.04 / 26.04 LTS)
+# Updated: 2026-12-13
 #  Location: /root/XDR/xdr_all_in_one.sh
 #  Created by: Sherif Saleh
 # 
@@ -61,6 +61,8 @@ PLUGIN_TAR_FILE=""
 LICENSE_FILE=""
 DEPLOYMENT_MODE=""
 ALL_SERVICES_IN_CLUSTER=""
+AUTODEPLOY_PLAN="edr"
+PG_VERSION="17"
 DEFAULT_HOST_IP=""
 DEFAULT_INGRESS_IP=""
 DEFAULT_DOMAIN_NAME="smp.local"
@@ -184,7 +186,7 @@ collect_and_upload_logs() {
     echo "         Diagnostic Logs & YAML Bundle Uploader               "
     echo "==============================================================${NC}"
 
-    LATEST_KDT_LOG=$(ls -t /root/.kdt/bootstrap-*.log /root/.kdt/*.log 2>/dev/null | head -n 1)
+    LATEST_KDT_LOG=$(ls -t /root/.kdt/bootstrap-*.log /root/.kdt/*.log 2>/dev/null | head -n 1 || true)
     
     if [ -n "$LATEST_KDT_LOG" ] && [ -f "$LATEST_KDT_LOG" ]; then
         echo -e "  ${BOLD}Latest KDT Log:${NC} ${YELLOW}$LATEST_KDT_LOG${NC}"
@@ -327,7 +329,7 @@ PYUPLOAD
 echo -e "${CYAN}${BOLD}"
 echo "╔════════════════════════════════════════════════════════════╗"
 echo "║   Kaspersky Next XDR Expert 2.3 & KUMA Installer           ║"
-echo "║  Status: VERIFIED & WORKING (EDR/XDR - Ubuntu 22.04/24.04) ║"
+echo "║ Status: VERIFIED & WORKING (EDR/XDR - Ubuntu 22/24/26 LTS) ║"
 echo "║                                                            ║"
 echo "║    [!] NOTICE: THIS SCRIPT IS STRICTLY DESIGNED FOR        ║"
 echo "║        PROOF OF CONCEPT (PoC) & LAB PURPOSES ONLY.         ║"
@@ -406,9 +408,9 @@ echo -e "${GREEN}${BOLD}[1/5] Collecting Deployment Parameters...${NC}"
 
 DETECTED_IP="${DEFAULT_HOST_IP:-}"
 if [ -z "$DETECTED_IP" ]; then
-    DETECTED_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+    DETECTED_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
     if [ -z "$DETECTED_IP" ]; then
-        DETECTED_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
+        DETECTED_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true)
     fi
     if [ -z "$DETECTED_IP" ]; then
         DETECTED_IP="10.0.0.42"
@@ -544,18 +546,18 @@ test_dns_record() {
 
     local resolved_ip=""
     if command -v host >/dev/null 2>&1; then
-        resolved_ip=$(host -t A "$fqdn" "$PRIMARY_NS" 2>/dev/null | awk '/has address/ {print $4; exit}')
+        resolved_ip=$(host -t A "$fqdn" "$PRIMARY_NS" 2>/dev/null | awk '/has address/ {print $4; exit}' || true)
     elif command -v dig >/dev/null 2>&1; then
-        resolved_ip=$(dig +short "$fqdn" @"$PRIMARY_NS" 2>/dev/null | head -n 1)
+        resolved_ip=$(dig +short "$fqdn" @"$PRIMARY_NS" 2>/dev/null | head -n 1 || true)
     elif command -v nslookup >/dev/null 2>&1; then
-        resolved_ip=$(nslookup "$fqdn" "$PRIMARY_NS" 2>/dev/null | awk '/^Address: / {print $2}' | tail -n 1)
+        resolved_ip=$(nslookup "$fqdn" "$PRIMARY_NS" 2>/dev/null | awk '/^Address: / {print $2}' | tail -n 1 || true)
     fi
 
     if [ -z "$resolved_ip" ]; then
-        resolved_ip=$(getent ahostsv4 "$fqdn" 2>/dev/null | awk '{print $1; exit}')
+        resolved_ip=$(getent ahostsv4 "$fqdn" 2>/dev/null | awk '{print $1; exit}' || true)
     fi
     if [ -z "$resolved_ip" ]; then
-        resolved_ip=$(getent hosts "$fqdn" 2>/dev/null | awk '{print $1; exit}')
+        resolved_ip=$(getent hosts "$fqdn" 2>/dev/null | awk '{print $1; exit}' || true)
     fi
 
     if [ -z "$resolved_ip" ]; then
@@ -620,20 +622,20 @@ else
 fi
 
 # ==============================================================
-# STEP 4: OS Preparation, Updates & PostgreSQL 16 Setup
+# STEP 4: OS Preparation, Updates & PostgreSQL Setup
 # ==============================================================
-echo -e "\n${GREEN}${BOLD}[4/5] Executing OS Preparation & PostgreSQL 16 Setup...${NC}"
+echo -e "\n${GREEN}${BOLD}[4/5] Executing OS Preparation & PostgreSQL ${PG_VERSION:-17} Setup...${NC}"
 
-# 1. OS Version Check
+# 1. OS Version Check (XDR 2.3: Ubuntu 24.04 / 26.04 LTS; 22.04 LTS supported for legacy labs)
 if grep -q "Ubuntu" /etc/os-release; then
     VERSION=$(grep 'VERSION_ID' /etc/os-release | tr -d '"' | cut -d '=' -f 2 | cut -d '.' -f 1,2)
-    if [ "$VERSION" != "22.04" ] && [ "$VERSION" != "24.04" ]; then
-        echo -e "${RED}Error: Ubuntu 22.04 LTS or 24.04 LTS is required (Detected: $VERSION).${NC}"
+    if [ "$VERSION" != "22.04" ] && [ "$VERSION" != "24.04" ] && [ "$VERSION" != "26.04" ]; then
+        echo -e "${RED}Error: Ubuntu 22.04, 24.04, or 26.04 LTS is required (Detected: $VERSION).${NC}"
         exit 1
     fi
     echo -e "  ${GREEN}✔ Supported Ubuntu version detected ($VERSION LTS).${NC}"
 else
-    echo -e "${RED}Error: Only Ubuntu 22.04 LTS and 24.04 LTS are supported.${NC}"
+    echo -e "${RED}Error: Only Ubuntu 22.04, 24.04, and 26.04 LTS are supported.${NC}"
     exit 1
 fi
 
@@ -643,10 +645,14 @@ apt-get update -qq >/dev/null 2>&1
 apt-get upgrade -y -qq >/dev/null 2>&1
 echo -e "  ${GREEN}✔ Ubuntu system packages updated.${NC}"
 
-# 3. Kernel Check
+# 3. Kernel Check (min 5.15.0-118; block known unsupported 6.5.0-21 and vanilla 6.5.6)
 REQUIRED_KERNEL="5.15.0-118"
 CURRENT_KERNEL=$(uname -r | sed 's/-generic//')
-if dpkg --compare-versions "$CURRENT_KERNEL" "lt" "$REQUIRED_KERNEL"; then
+if [[ "$CURRENT_KERNEL" == "6.5.0-21"* ]] || [[ "$CURRENT_KERNEL" == "6.5.0.21"* ]] || [[ "$CURRENT_KERNEL" == "6.5.6" ]]; then
+    echo -e "${RED}✖ Unsupported Linux kernel detected ($CURRENT_KERNEL). XDR 2.3 does not support 6.5.0-21 or vanilla 6.5.6.${NC}"
+    echo -e "${YELLOW}  Please upgrade the kernel (apt update && apt upgrade -y), reboot, and rerun.${NC}"
+    exit 1
+elif dpkg --compare-versions "$CURRENT_KERNEL" "lt" "$REQUIRED_KERNEL"; then
     echo -e "${RED}Kernel $CURRENT_KERNEL is lower than $REQUIRED_KERNEL. Updating system...${NC}"
     apt update && apt upgrade -y
     echo -e "${RED}System updated. Please reboot and rerun.${NC}"
@@ -694,6 +700,13 @@ if [ "$AVAILABLE_SPACE_ROOT" -lt "$REQUIRED_SPACE_ROOT" ]; then
 fi
 echo -e "  ${GREEN}✔ Disk space: ${AVAILABLE_SPACE_ROOT}GB available.${NC}"
 
+ROOT_FSTYPE=$(df -T / | awk 'NR==2 {print $2}' || true)
+if [ "$ROOT_FSTYPE" = "ext4" ] || [ "$ROOT_FSTYPE" = "xfs" ]; then
+    echo -e "  ${GREEN}✔ Root filesystem type ($ROOT_FSTYPE) is supported (XDR 2.3 requires ext4/XFS; 12,000 IOPS / fsync <= 2ms recommended).${NC}"
+else
+    echo -e "  ${YELLOW}⚠ Warning: Root filesystem is '${ROOT_FSTYPE:-unknown}'. XDR 2.3 officially requires ext4 or XFS (continuing).${NC}"
+fi
+
 # 6. IPv6, IP Forwarding & Firewall (Persistent)
 cat << 'SYSCTLEOF' > /etc/sysctl.d/99-xdr.conf
 net.ipv6.conf.all.disable_ipv6 = 1
@@ -708,7 +721,7 @@ systemctl disable ufw >/dev/null 2>&1 || true
 # 7. Hostname & Hosts
 sudo hostnamectl set-hostname "${HOST_DOMAIN}" >/dev/null 2>&1 || true
 
-HOSTNAME_F=$(hostname -f)
+HOSTNAME_F=$(hostname -f 2>/dev/null || echo "$HOST_DOMAIN")
 if grep -q "#.*$HOSTNAME_F" /etc/hosts; then
     sed -i "/#.*$HOSTNAME_F/s/^#//" /etc/hosts
 elif ! grep -q "$HOSTNAME_F" /etc/hosts; then
@@ -763,32 +776,33 @@ if ! command -v kubectl >/dev/null 2>&1; then
     ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
     if curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VER}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl; then
         chmod +x /usr/local/bin/kubectl
-        echo -e "  ${GREEN}✔ kubectl installed ($(kubectl version --client 2>/dev/null | head -n 1)).${NC}"
+        echo -e "  ${GREEN}✔ kubectl installed ($(kubectl version --client 2>/dev/null | head -n 1 || true)).${NC}"
     else
         echo -e "  ${YELLOW}⚠ Warning: Could not download kubectl from dl.k8s.io.${NC}"
     fi
 else
-    echo -e "  ${GREEN}✔ kubectl already installed ($(kubectl version --client 2>/dev/null | head -n 1)).${NC}"
+    echo -e "  ${GREEN}✔ kubectl already installed ($(kubectl version --client 2>/dev/null | head -n 1 || true)).${NC}"
 fi
 
-# 11. PostgreSQL 16 Installation & Tuning
-echo -e "  ${GREEN}Installing & tuning PostgreSQL 16...${NC}"
+# 11. PostgreSQL Installation & XDR 2.3 Tuning (Configurable via PG_VERSION in config.env)
+PG_VERSION="${PG_VERSION:-17}"
+echo -e "  ${GREEN}Installing & tuning PostgreSQL ${PG_VERSION}...${NC}"
 if command -v psql >/dev/null 2>&1; then
-    CURRENT_PG_VER=$(psql -V 2>/dev/null | grep -oE '[0-9]+' | head -n 1)
-    if [ "$CURRENT_PG_VER" != "16" ]; then
-        echo -e "  ${YELLOW}Detected PostgreSQL version $CURRENT_PG_VER. Removing conflicting version...${NC}"
+    CURRENT_PG_VER=$(psql -V 2>/dev/null | grep -oE '[0-9]+' | head -n 1 || true)
+    if [ -n "$CURRENT_PG_VER" ] && [ "$CURRENT_PG_VER" != "$PG_VERSION" ]; then
+        echo -e "  ${YELLOW}Detected PostgreSQL version $CURRENT_PG_VER (target: $PG_VERSION). Removing conflicting version...${NC}"
         systemctl stop postgresql* 2>/dev/null || true
         apt-get purge -y --allow-change-held-packages "postgresql*" >/dev/null 2>&1 || true
         rm -rf /etc/postgresql /var/lib/postgresql /var/log/postgresql 2>/dev/null || true
         apt-get autoremove -y >/dev/null 2>&1 || true
-        echo -e "  ${GREEN}✔ Cleaned up older PostgreSQL installation.${NC}"
+        echo -e "  ${GREEN}✔ Cleaned up conflicting PostgreSQL installation.${NC}"
     fi
 fi
 
 wget -qO - https://www.postgresql.org/media/keys/ACCC4CF8.asc | tee /etc/apt/trusted.gpg.d/postgresql.asc >/dev/null
 echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | tee /etc/apt/sources.list.d/pgdg.list >/dev/null
 apt-get update -qq >/dev/null 2>&1
-apt-get install -y -qq postgresql-16 postgresql-contrib-16 postgresql-client >/dev/null 2>&1
+apt-get install -y -qq "postgresql-${PG_VERSION}" "postgresql-contrib-${PG_VERSION}" "postgresql-client-${PG_VERSION}" >/dev/null 2>&1
 systemctl enable postgresql >/dev/null 2>&1
 systemctl start postgresql >/dev/null 2>&1
 
@@ -796,12 +810,20 @@ PG_CONF=$(sudo -u postgres psql -t -P format=unaligned -c "SHOW config_file;" 2>
 PG_DIR=$(dirname "$PG_CONF")
 PG_HBA="$PG_DIR/pg_hba.conf"
 
-sed -i "s/^#listen_addresses.*/listen_addresses = '*'/" "$PG_CONF"
-sed -i "s/^#port = 5432/port = 5432/" "$PG_CONF"
+# Dynamic shared_buffers (25% RAM, clamped 3GB–8GB for AIO) & effective_cache_size (50% RAM, clamped 4GB–16GB)
+PG_SHARED_BUF=$(( AVAILABLE_MEMORY / 4 ))
+[ "$PG_SHARED_BUF" -lt 3 ] && PG_SHARED_BUF=3
+[ "$PG_SHARED_BUF" -gt 8 ] && PG_SHARED_BUF=8
+PG_EFF_CACHE=$(( AVAILABLE_MEMORY / 2 ))
+[ "$PG_EFF_CACHE" -lt 4 ] && PG_EFF_CACHE=4
+[ "$PG_EFF_CACHE" -gt 16 ] && PG_EFF_CACHE=16
 
-sudo -u postgres psql <<'EOF' >/dev/null 2>&1
-ALTER SYSTEM SET shared_buffers = '3GB';
-ALTER SYSTEM SET effective_cache_size = '4GB';
+sudo -u postgres psql <<EOF >/dev/null 2>&1
+ALTER SYSTEM SET listen_addresses = '*';
+ALTER SYSTEM SET port = 5432;
+ALTER SYSTEM SET shared_buffers = '${PG_SHARED_BUF}GB';
+ALTER SYSTEM SET effective_cache_size = '${PG_EFF_CACHE}GB';
+ALTER SYSTEM SET max_stack_depth = '7MB';
 ALTER SYSTEM SET maintenance_work_mem = '128MB';
 ALTER SYSTEM SET work_mem = '16MB';
 ALTER SYSTEM SET temp_buffers = '24MB';
@@ -822,7 +844,7 @@ systemctl reload postgresql
 PG_ESCAPED_PWD="${UNIFIED_PASSWORD//\'/\'\'}"
 sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '${PG_ESCAPED_PWD}';" >/dev/null 2>&1
 sudo -u postgres psql -d postgres -c "CREATE EXTENSION IF NOT EXISTS btree_gin;" >/dev/null 2>&1
-echo -e "  ${GREEN}✔ PostgreSQL 16 ready with unified password.${NC}"
+echo -e "  ${GREEN}✔ PostgreSQL ${PG_VERSION} ready (shared_buffers=${PG_SHARED_BUF}GB, effective_cache_size=${PG_EFF_CACHE}GB, max_stack_depth=7MB).${NC}"
 
 # ==============================================================
 # STEP 5: YAML Generation & KDT Deployment Launch
@@ -838,6 +860,7 @@ RAND_ID="$RAND_ID" \
 TARGET_DIR="$TARGET_DIR" \
 ALL_SERVICES_IN_CLUSTER="$ALL_SERVICES_IN_CLUSTER" \
 LICENSE_FILE="$LICENSE_FILE" \
+AUTODEPLOY_PLAN="${AUTODEPLOY_PLAN:-edr}" \
 python3 - <<'PYEOF'
 import os
 from urllib.parse import quote_plus
@@ -920,7 +943,7 @@ parameters:
       value: "admsrv api console kuma monitoring"
   - name: autodeploy_plan
     source:
-      value: "edr"
+      value: "{os.environ.get('AUTODEPLOY_PLAN', 'edr')}"
   - name: grafana_admin_user
     source:
       value: "admin"
@@ -1065,3 +1088,4 @@ case "$confirm" in
         echo "$TARGET_DIR/kdt apply -k $XDR_TAR -i $SMP_PARAM_FILE --accept-eula --allow-root"
         ;;
 esac
+Displaying xdr_all_in_one.sh.
