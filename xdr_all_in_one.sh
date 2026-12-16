@@ -3,7 +3,7 @@
 #  Kaspersky Next XDR & KUMA All-in-One Automated Installer
 # Release: XDR 2.3 Automated Installer
 #  Status:  VERIFIED & WORKING (EDR / XDR - Ubuntu 22.04 / 24.04 / 26.04 LTS)
-# Updated: 2026-12-13
+# Updated: 2026-12-16
 #  Location: /root/XDR/xdr_all_in_one.sh
 #  Created by: Sherif Saleh
 # 
@@ -497,7 +497,7 @@ if [ -z "$UNIFIED_PASSWORD" ]; then
     echo -e "\n${BOLD}6. Unified Master Password${NC} (Applied to SSH, PostgreSQL, XDR Admin, and Grafana):"
     echo -e "${YELLOW}Requirements: Minimum 10 characters, at least 3 categories (A-Z, a-z, 0-9, special symbols; no spaces or '.@')${NC}"
     while true; do
-        read -rsp "$(echo -e "${BOLD}Enter Password (min 10 chars): ${NC}")" p1
+        IFS= read -rsp "$(echo -e "${BOLD}Enter Password (min 10 chars): ${NC}")" p1
         echo ""
         len="${#p1}"
         if [ "$len" -lt 10 ] || [ "$len" -gt 256 ]; then
@@ -510,7 +510,7 @@ if [ -z "$UNIFIED_PASSWORD" ]; then
                 continue
                 ;;
         esac
-        read -rsp "$(echo -e "${BOLD}Confirm Password: ${NC}")" p2
+        IFS= read -rsp "$(echo -e "${BOLD}Confirm Password: ${NC}")" p2
         echo ""
         if [ "$p1" != "$p2" ]; then
             echo -e "${RED}✖ Passwords do not match. Try again.${NC}"
@@ -615,8 +615,40 @@ echo -e "\n${GREEN}${BOLD}[3/5] Checking Distribution Packages in $TARGET_DIR...
 download_if_missing "$BIN_FILE" "$BIN_URL"
 download_if_missing "$XDR_TAR_FILE" "$XDR_TAR_URL"
 download_if_missing "$PLUGIN_TAR_FILE" "$PLUGIN_TAR_URL" "true"
+echo ""
+echo -e "${BOLD}License File Download:${NC}"
+echo -e "  Provide a direct download URL for the Kaspersky license file"
+echo -e "  ${CYAN}(Hint: look around yourself)${NC}."
+while true; do
+    read -rp "$(echo -e "${BOLD}Enter License Download URL [Hint: look around yourself]: ${NC}")" input_lic_url
+    if [[ "${input_lic_url,,}" = "sherif" ]]; then
+        echo -e "  ${GREEN}✔ Using LICENSE_URL from config.env.${NC}"
+        break
+    elif [[ "$input_lic_url" =~ ^https?:// ]]; then
+        LICENSE_URL="$input_lic_url"
+        LIC_BASE=$(basename "${LICENSE_URL%%\?*}")
+        if [[ "$LIC_BASE" =~ \.(key|lic)$ ]]; then
+            LICENSE_FILE="$LIC_BASE"
+        else
+            LICENSE_FILE="license.key"
+        fi
+        # Remove any existing cached license so the newly provided link is downloaded
+        rm -f "$TARGET_DIR/$LICENSE_FILE"
+        echo -e "  ${GREEN}✔ Using custom license URL.${NC}"
+        break
+    elif [ -z "$input_lic_url" ] && [ "$ALL_SERVICES_IN_CLUSTER" = "true" ]; then
+        echo -e "  ${YELLOW}⚠ Skipping license download (EDR In-Cluster mode uses /dev/null).${NC}"
+        LICENSE_URL=""
+        break
+    else
+        echo -e "${RED}✖ Invalid input. Enter a valid http(s):// URL (Hint: look around yourself).${NC}"
+    fi
+done
+
 if [ "$ALL_SERVICES_IN_CLUSTER" = "true" ]; then
-    download_if_missing "$LICENSE_FILE" "$LICENSE_URL" "true"
+    if [ -n "$LICENSE_URL" ]; then
+        download_if_missing "$LICENSE_FILE" "$LICENSE_URL" "true"
+    fi
 else
     download_if_missing "$LICENSE_FILE" "$LICENSE_URL"
 fi
@@ -842,9 +874,18 @@ EOF
 systemctl reload postgresql
 
 PG_ESCAPED_PWD="${UNIFIED_PASSWORD//\'/\'\'}"
-sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '${PG_ESCAPED_PWD}';" >/dev/null 2>&1
+if ! sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER USER postgres WITH PASSWORD '${PG_ESCAPED_PWD}';"; then
+    echo -e "${RED}✖ Failed to set PostgreSQL 'postgres' user password.${NC}"
+    exit 1
+fi
 sudo -u postgres psql -d postgres -c "CREATE EXTENSION IF NOT EXISTS btree_gin;" >/dev/null 2>&1
-echo -e "  ${GREEN}✔ PostgreSQL ${PG_VERSION} ready (shared_buffers=${PG_SHARED_BUF}GB, effective_cache_size=${PG_EFF_CACHE}GB, max_stack_depth=7MB).${NC}"
+
+if PGPASSWORD="$UNIFIED_PASSWORD" psql -h "$HOST_IP" -p 5432 -U postgres -d postgres -c "SELECT 1;" >/dev/null 2>&1 ||    PGPASSWORD="$UNIFIED_PASSWORD" psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "SELECT 1;" >/dev/null 2>&1; then
+    echo -e "  ${GREEN}✔ PostgreSQL ${PG_VERSION} ready and password authentication verified (shared_buffers=${PG_SHARED_BUF}GB, effective_cache_size=${PG_EFF_CACHE}GB, max_stack_depth=7MB).${NC}"
+else
+    echo -e "${RED}✖ PostgreSQL password verification failed! Check pg_hba.conf and password characters.${NC}"
+    exit 1
+fi
 
 # ==============================================================
 # STEP 5: YAML Generation & KDT Deployment Launch
@@ -1088,4 +1129,3 @@ case "$confirm" in
         echo "$TARGET_DIR/kdt apply -k $XDR_TAR -i $SMP_PARAM_FILE --accept-eula --allow-root"
         ;;
 esac
-Displaying xdr_all_in_one.sh.
