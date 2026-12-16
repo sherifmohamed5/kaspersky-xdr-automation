@@ -80,14 +80,7 @@ BIN_FILE="${BIN_FILE:-$(basename "${BIN_URL%%\?*}")}"
 XDR_TAR_FILE="${XDR_TAR_FILE:-$(basename "${XDR_TAR_URL%%\?*}")}"
 PLUGIN_TAR_FILE="${PLUGIN_TAR_FILE:-$(basename "${PLUGIN_TAR_URL%%\?*}")}"
 
-if [ -z "${LICENSE_FILE:-}" ]; then
-    LICENSE_BASENAME=$(basename "${LICENSE_URL%%\?*}")
-    if [[ "$LICENSE_BASENAME" =~ \.(key|lic)$ ]]; then
-        LICENSE_FILE="$LICENSE_BASENAME"
-    else
-        LICENSE_FILE="license.key"
-    fi
-fi
+LICENSE_FILE="${LICENSE_FILE:-license.key}"
 
 if [ "$(id -u)" != "0" ]; then
     echo -e "${RED}Error: This script must be run as root (or with sudo).${NC}" 1>&2
@@ -427,7 +420,16 @@ while true; do
     fi
 done
 
-SUGG_INGRESS="${DEFAULT_INGRESS_IP:-10.0.0.182}"
+if [ -n "${DEFAULT_INGRESS_IP:-}" ]; then
+    SUGG_INGRESS="$DEFAULT_INGRESS_IP"
+else
+    IFS=. read -r _o1 _o2 _o3 _o4 <<< "$HOST_IP"
+    if [ "$_o4" -lt 254 ]; then
+        SUGG_INGRESS="${_o1}.${_o2}.${_o3}.$((_o4 + 1))"
+    else
+        SUGG_INGRESS="${_o1}.${_o2}.${_o3}.$((_o4 - 1))"
+    fi
+fi
 while true; do
     read -rp "$(echo -e "${BOLD}2. Kubernetes Gateway / Ingress IP (Format: X.X.X.X)${NC} [${YELLOW}$SUGG_INGRESS${NC}]: ")" input_ingress
     INGRESS_IP="${input_ingress:-$SUGG_INGRESS}"
@@ -626,12 +628,7 @@ while true; do
         break
     elif [[ "$input_lic_url" =~ ^https?:// ]]; then
         LICENSE_URL="$input_lic_url"
-        LIC_BASE=$(basename "${LICENSE_URL%%\?*}")
-        if [[ "$LIC_BASE" =~ \.(key|lic)$ ]]; then
-            LICENSE_FILE="$LIC_BASE"
-        else
-            LICENSE_FILE="license.key"
-        fi
+        LICENSE_FILE="license.key"
         # Remove any existing cached license so the newly provided link is downloaded
         rm -f "$TARGET_DIR/$LICENSE_FILE"
         echo -e "  ${GREEN}✔ Using custom license URL.${NC}"
